@@ -153,7 +153,14 @@
   }
   .priceWrap span{font-family:'IBM Plex Mono',monospace;font-size:16px;color:var(--warn)}
   .priceWrap input[type=text]{border:none;padding-left:6px;min-width:0;width:100%}
-  .priceSrc{font-size:12px;color:var(--warn);margin-top:6px;min-height:1em}
+  .priceSrc{font-size:12px;color:var(--warn);margin-top:6px;min-height:1em;line-height:1.45}
+  .priceLinks{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px}
+  .priceLinks span{font-size:12px;color:var(--warn);margin-right:2px}
+  .priceLinks a{
+    font-size:13px;font-weight:600;color:var(--purple-dark);text-decoration:none;
+    background:var(--mist);border:1px solid var(--line);border-radius:8px;padding:8px 10px;
+  }
+  .priceLinks a:focus-visible{outline:3px solid var(--purple);outline-offset:2px}
   .saveBox #noteIn{width:100%;margin-top:10px;font-family:inherit;font-size:15px}
   .saveBox .btnPrimary{width:100%;margin-top:10px}
   .saveBox .btnPrimary:disabled{background:var(--held);cursor:default}
@@ -231,10 +238,16 @@
     <ul class="holdings" id="vHoldings"></ul>
     <div class="saveBox" id="saveBox">
       <div class="priceRow">
-        <label for="priceIn">List price</label>
+        <label for="priceIn" id="priceLbl">List price</label>
         <div class="priceWrap"><span id="curSym">$</span><input type="text" id="priceIn" inputmode="decimal" placeholder="0.00" autocomplete="off"></div>
       </div>
-      <div class="priceSrc" id="priceSrc"></div>
+      <div class="priceSrc" id="priceSrc" aria-live="polite"></div>
+      <div class="priceLinks staffOnly">
+        <span>Check prices:</span>
+        <a id="lnkAbe" target="_blank" rel="noopener">AbeBooks</a>
+        <a id="lnkAmz" target="_blank" rel="noopener">Amazon</a>
+        <a id="lnkEbaySold" target="_blank" rel="noopener">eBay sold</a>
+      </div>
       <input type="text" id="noteIn" placeholder="Note (optional): condition, copies…" aria-label="Note" autocomplete="off">
       <button class="btnPrimary" id="saveBtn">Save to Google Sheet</button>
       <div class="saveMsg" id="saveMsg" aria-live="polite"></div>
@@ -401,19 +414,74 @@ function newRec(isbn){
   $('noteIn').value = '';
   $('curSym').textContent = '$';
   $('priceSrc').textContent = 'Type the price printed on the jacket or back cover.';
+  const q = encodeURIComponent(isbn);
+  $('lnkAbe').href = 'https://www.abebooks.com/servlet/SearchResults?isbn=' + q;
+  $('lnkAmz').href = 'https://www.amazon.com/s?k=' + q + '&i=stripbooks';
+  $('lnkEbaySold').href = 'https://www.ebay.com/sch/i.html?_nkw=' + q + '&LH_Sold=1&LH_Complete=1';
   const btn = $('saveBtn');
   btn.disabled = false; btn.textContent = T.save;
   setSaveMsg('', '');
   return rec;
 }
 
-function setPrice(r, amount, currency, src){
+function money(n){ return '$' + Number(n).toFixed(2); }
+
+function setPrice(r, amount, currency, src, msg){
   r.price = amount; r.currency = currency; r.priceSrc = src;
   if(r !== rec) return;
   $('priceIn').value = amount.toFixed(2);
   $('curSym').textContent = CUR_SYMBOLS[currency] || currency + ' ';
-  $('priceSrc').textContent = 'Filled in from the ' + src.toLowerCase() +
-    (currency !== 'USD' ? ' (' + currency + ')' : '') + '. Edit it if it\u2019s wrong.';
+  $('priceSrc').textContent = msg || ('Filled in from the ' + src.toLowerCase() +
+    (currency !== 'USD' ? ' (' + currency + ')' : '') + '. Edit it if it\u2019s wrong.');
+}
+
+/* ============ Market price (staff view) ============
+   The Google Sheet script looks the ISBN up on eBay (if it has eBay keys)
+   and returns the median Buy It Now price. It replaces a cover or catalog
+   price, but never a price you typed. With no eBay result, the AbeBooks /
+   Amazon / eBay-sold buttons are the fallback: look, then type a price. */
+async function fetchMarketPrice(isbn){
+  const url = sheetUrl();
+  if(!url) return { ok:false, configured:false };
+  try{
+    const ctrl = new AbortController();
+    const timer = setTimeout(()=>ctrl.abort(), 15000);
+    const res = await fetch(url + '?isbn=' + encodeURIComponent(isbn), { signal: ctrl.signal });
+    clearTimeout(timer);
+    return await res.json();
+  }catch(e){
+    return { ok:false, configured:true, error:'couldn\u2019t reach the sheet script' };
+  }
+}
+
+async function priceLookup(r){
+  if(donorMode) return;
+  const coverMsg = () => r.price != null && r.priceSrc !== 'Typed'
+    ? 'Cover price ' + money(r.price) + ' from the ' + r.priceSrc.toLowerCase() + '. '
+    : '';
+  if(sheetUrl()) $('priceSrc').textContent = coverMsg() + 'Looking up eBay prices\u2026';
+  const j = await fetchMarketPrice(r.isbn);
+  r.market = j;
+  if(r.saved || r.priceSrc === 'Typed') return;
+
+  if(j && j.ok && j.count && j.median){
+    const cover = coverMsg();
+    const range = j.count > 1 ? ' (range ' + money(j.low) + '\u2013' + money(j.high) + ')' : '';
+    setPrice(r, j.median, 'USD', 'eBay median of ' + j.count + ' listing' + (j.count === 1 ? '' : 's'),
+      'Median asking price of ' + j.count + ' eBay listing' + (j.count === 1 ? '' : 's') +
+      ' for this ISBN' + range + '. ' + (cover ? cover.replace(/\. $/, '') + '. ' : '') +
+      'Edit it if it\u2019s wrong.');
+    return;
+  }
+  if(r !== rec) return;
+  let why;
+  if(j && j.ok) why = 'No eBay listings for this ISBN.';
+  else if(j && j.configured === false) why = 'Automatic eBay prices aren\u2019t set up yet.';
+  else why = 'Couldn\u2019t get eBay prices' + (j && j.error ? ' (' + j.error + ')' : '') + '.';
+  $('priceSrc').textContent = why + ' ' +
+    (r.price != null
+      ? coverMsg() + 'That\u2019s not a market price: check the buttons below and type one if needed.'
+      : 'Check the buttons below, then type a price.');
 }
 
 /* The 5-digit add-on beside the ISBN encodes the suggested retail price:
@@ -448,6 +516,7 @@ async function lookup(rawIsbn, priceCode){
   const r = newRec(isbn);
   const scanned = decodeEan5(priceCode);
   if(scanned) setPrice(r, scanned.amount, scanned.currency, 'Price barcode');
+  priceLookup(r);
   // Publisher/author details come from Google Books for every scan; fetched in
   // parallel so it never slows the held / not-held answer.
   bookInfoP = fetchBookInfo(isbn);
@@ -769,6 +838,7 @@ $('sheetUrl').addEventListener('change', e => store.set('gts.sheetUrl', e.target
 $('batchIn').addEventListener('change', e => store.set('gts.batch', e.target.value.trim()));
 const sheetUrl = () => $('sheetUrl').value.trim();
 
+if(!donorMode) $('priceLbl').textContent = 'Price';
 if(donorMode){
   document.body.classList.add('donor');
   document.title = 'Book Gift Scanner \u00b7 K-State Libraries';
@@ -955,7 +1025,12 @@ $('testSheet').addEventListener('click', async () => {
   msg.textContent = 'Checking…';
   try{
     const j = await (await fetch(url)).json();
-    msg.textContent = j.ok ? 'Connected to “' + j.sheet + '” (' + j.rows + ' books so far).' : (j.error || 'The script answered with an error.');
+    msg.textContent = j.ok
+      ? 'Connected to “' + j.sheet + '” (' + j.rows + ' books so far). ' +
+        (j.ebay === true ? 'eBay prices: on.'
+         : j.ebay === false ? 'eBay prices: not set up (add the eBay keys to the script).'
+         : 'eBay prices: this sheet script is an older version; update it to get eBay prices.')
+      : (j.error || 'The script answered with an error.');
   }catch(e){
     msg.textContent = 'Couldn’t confirm from this browser. Save one book and check the sheet.';
   }
